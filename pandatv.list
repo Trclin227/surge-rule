@@ -1,0 +1,5 @@
+DOMAIN-SUFFIX,pandalive.co.kr
+DOMAIN,chat-ws.neolive.kr
+DOMAIN-WILDCARD,ffdced10e5f6.*.playback.live-video.net
+DOMAIN-WILDCARD,ffdced10e5f6.*.playlist.live-video.net
+DOMAIN-WILDCARD,ffdced10e5f6.*.j.cloudfront.hls.live-video.net
