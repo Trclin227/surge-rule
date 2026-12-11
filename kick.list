@@ -1,0 +1,5 @@
+DOMAIN-SUFFIX,kick.com
+DOMAIN,ws-us2.pusher.com
+DOMAIN-WILDCARD,fa723fc1b171.*.playback.live-video.net
+DOMAIN-WILDCARD,fa723fc1b171.*.playlist.live-video.net
+DOMAIN-WILDCARD,fa723fc1b171.*.j.cloudfront.hls.live-video.net
