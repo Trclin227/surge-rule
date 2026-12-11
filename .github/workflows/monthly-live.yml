@@ -1,0 +1,150 @@
+name: Monthly live domain verification
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '17 2 11 * *'
+permissions:
+  contents: write
+concurrency:
+  group: monthly-live-domain-check
+  cancel-in-progress: false
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Verify stream data and publish missing rules
+        shell: python
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          import base64, fnmatch, json, os, re, time
+          from urllib.parse import urljoin, urlsplit, quote
+          import requests
+          
+          repo = os.environ['GITHUB_REPOSITORY']
+          api = 'https://api.github.com/repos/' + repo
+          client = requests.Session()
+          client.headers.update({'User-Agent': 'Mozilla/5.0', 'Accept': '*/*'})
+          
+          def fetch(url, **kwargs):
+              response = client.request(kwargs.pop('method', 'GET'), url, timeout=(7, 15), **kwargs)
+              response.raise_for_status()
+              return response
+          
+          def probe(platform, start, referer, flv=False):
+              headers = {'Referer': referer, 'Origin': referer.rstrip('/')}
+              hosts = set()
+              url = start
+              for _ in range(4):
+                  if urlsplit(url).scheme not in ('http', 'https'):
+                      raise ValueError('unsupported stream scheme')
+                  with fetch(url, headers=headers, stream=True) as r:
+                      hosts.update(urlsplit(h.url).hostname for h in [*r.history, r])
+                      prefix = next(r.iter_content(512), b'')
+                      if flv:
+                          if prefix.startswith(b'FLV'):
+                              return hosts
+                          raise ValueError('missing FLV signature')
+                      if not prefix.startswith(b'#EXTM3U'):
+                          raise ValueError('missing playlist signature')
+                      data = bytearray(prefix)
+                      for chunk in r.iter_content(8192):
+                          data.extend(chunk)
+                          if len(data) > 2_000_000:
+                              raise ValueError('oversize playlist')
+                      lines = data.decode().splitlines()
+                      child = next(line.strip() for line in lines if line.strip() and not line.startswith('#'))
+                      url = urljoin(r.url, child)
+                      if any(line.startswith('#EXT-X-STREAM-INF') for line in lines):
+                          continue
+                  with fetch(url, headers={**headers, 'Range':'bytes=0-1023'}, stream=True) as media:
+                      b = next(media.iter_content(1024), b'')
+                      if not ((len(b)>376 and b[0]==b[188]==b[376]==71) or b[4:8] in (b'ftyp', b'styp', b'moof', b'mdat', b'sidx', b'emsg')):
+                          raise ValueError('unverified segment format')
+                      hosts.update(urlsplit(h.url).hostname for h in [*media.history, media])
+                      return hosts
+              raise ValueError('playlist depth exceeded')
+          
+          def rooms(p):
+              if p=='soop':
+                  rows=fetch('https://api.m.sooplive.com/broad/a/list?order_type=view_cnt&page=1').json()['data']['groups'][0]['contents']
+                  return [(str(i['broad_no']),i['user_id']) for i in rows if i.get('broad_no')]
+              if p=='pandatv':
+                  rows=fetch('https://api.pandalive.co.kr/v1/live').json()['list']
+                  return [i['userId'] for i in rows if not i.get('isAdult') and not i.get('isPw')]
+              if p=='kick':
+                  rows=fetch('https://kick.com/stream/livestreams/en?page=1&limit=8').json()['data']
+                  return [i['channel']['slug'] for i in rows]
+              if p=='twitcasting':
+                  html=fetch('https://twitcasting.tv/').text
+                  return list(dict.fromkeys(re.findall(r'href="/(?:user/)?([a-zA-Z0-9_:]+)/movie/[0-9]+',html)))
+              ids=[]
+              for region in ('TW','JP'):
+                  data=fetch('https://api-dsa.17app.co/api/v1/cells',params={'tab':'hot','region':region}).json()
+                  ids.extend(re.findall(r'"liveStreamID"\s*:\s*"?([1-9][0-9]+)',json.dumps(data))[:3])
+              return list(dict.fromkeys(ids))
+          
+          def stream(p,room):
+              if p=='soop':
+                  no,bj=room
+                  ref='https://play.sooplive.com/'
+                  hdr={'Referer':ref,'Origin':ref.rstrip('/')}
+                  ch=fetch('https://live.sooplive.com/afreeca/player_live_api.php',method='POST',params={'bjid':bj},data={'bid':bj,'bno':no,'type':'aid','stream_type':'common','quality':'master','player_type':'html5'},headers=hdr).json()['CHANNEL']
+                  link=fetch('https://livestream-manager.sooplive.com/broad_stream_assign.html',params={'return_type':'gcp_cdn','broad_key':no+'-common-master-hls'},headers=hdr).json()['view_url']
+                  return link+('&' if '?' in link else '?')+'aid='+quote(ch['AID'],safe=''),ref
+              if p=='pandatv':
+                  ref='https://www.pandalive.co.kr/'
+                  data=fetch('https://api.pandalive.co.kr/v1/live/play',method='POST',data={'action':'watch','userId':room},headers={'Referer':ref,'Origin':ref.rstrip('/')}).json()
+                  return re.search(r'https://[^" ]+?\.m3u8[^" ]*',json.dumps(data)).group(),ref
+              if p=='kick':
+                  return fetch('https://kick.com/api/v2/channels/'+room).json()['playback_url'],'https://kick.com/'
+              if p=='twitcasting':
+                  data=fetch('https://twitcasting.tv/streamserver.php',params={'target':room,'mode':'client','player':'pc_web'}).json()
+                  return next(iter(data['tc-hls']['streams'].values())),'https://twitcasting.tv/'
+              ref='https://17.live/'
+              base='https://wap-api.17app.co/api/v1/lives/'+room
+              hdr={'Referer':ref,'Origin':ref.rstrip('/')}
+              fetch(base+'/enter',method='POST',json={},headers=hdr)
+              items=fetch(base+'/viewers/alive',method='POST',json={},headers=hdr).json()['rtmpUrls']
+              return next(i['url'] for i in items if i.get('url','').startswith(('http://','https://'))).replace('http://','https://',1),ref
+          
+          def covered(host,rules):
+              for row in rules.splitlines():
+                  kind,sep,pattern=row.strip().partition(',')
+                  if kind=='DOMAIN' and host==pattern or kind=='DOMAIN-SUFFIX' and (host==pattern or host.endswith('.'+pattern)) or kind=='DOMAIN-WILDCARD' and fnmatch.fnmatchcase(host,pattern):
+                      return True
+              return False
+          
+          failed=[]
+          for platform in ('pandatv','kick','soop','17live','twitcasting'):
+              verified=set()
+              count=0
+              try:
+                  for room in rooms(platform)[:6]:
+                      try:
+                          url,ref=stream(platform,room)
+                          verified.update(probe(platform,url,ref,platform=='17live'))
+                          count+=1
+                          if count==3: break
+                      except Exception as exc:
+                          print(platform,type(exc).__name__,getattr(getattr(exc,'response',None),'status_code',None),flush=True)
+                  if not count: raise ValueError('no verified media')
+                  gh={'Authorization':'Bearer '+os.environ['GH_TOKEN']}
+                  path=api+'/contents/'+platform+'.list'
+                  old=fetch(path,params={'ref':platform},headers=gh).json()
+                  rules=base64.b64decode(old['content']).decode()
+                  extra=sorted(h for h in verified if re.fullmatch(r'(?:[a-z0-9-]+\.)+[a-z]{2,}',h) and not covered(h,rules))
+                  if extra:
+                      new=rules.rstrip()+'\n'+''.join('DOMAIN,'+h+'\n' for h in extra)
+                      assert all(covered(h,new) for h in verified)
+                      fetch(path,method='PUT',headers=gh,json={'message':'Add verified '+platform+' media hosts','branch':platform,'sha':old['sha'],'content':base64.b64encode(new.encode()).decode()})
+                      check=fetch(path,params={'ref':platform},headers=gh).json()
+                      assert base64.b64decode(check['content']).decode()==new
+                  result=f'{platform}: {count} verified streams; hosts: '+', '.join(sorted(verified))+'; added: '+str(len(extra))
+              except Exception as exc:
+                  failed.append(platform)
+                  result=f'{platform}: incomplete ({type(exc).__name__})'
+              print(result,flush=True)
+              with open(os.environ['GITHUB_STEP_SUMMARY'],'a') as report: print('- '+result,file=report)
+          if failed: raise SystemExit('Incomplete: '+', '.join(failed))
